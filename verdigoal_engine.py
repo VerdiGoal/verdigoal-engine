@@ -65,6 +65,7 @@ def from_football_data(code, season):
             "status": STATUS_MAP.get(m["status"], "scheduled"),
             "hg": ft.get("home"), "ag": ft.get("away"),
             "round": m.get("matchday"),
+            "venue": m.get("venue"),
         })
     return out
 
@@ -225,8 +226,9 @@ def team_stats(matches, R, now):
                           "away": {"p": 0, "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0},
                           "cs": 0, "fts": 0, "btts": 0, "o25": 0, "recent": [], "next": []}
     for m in matches:
-        for n in (m["home"], m["away"]):
+        for n, cr in ((m["home"], m.get("homeCrest")), (m["away"], m.get("awayCrest"))):
             T.setdefault(n, blank(n))
+            if cr: T[n]["crest"] = cr
     for m in fin:
         for side, opp, gf, ga, venue in ((m["home"], m["away"], m["hg"], m["ag"], "home"), (m["away"], m["home"], m["ag"], m["hg"], "away")):
             t, r = T[side], res(gf, ga)
@@ -340,6 +342,7 @@ def run():
     save(f"{OUT}/track-record.json", track_record(ledger, now))
     save(f"{OUT}/history.json", history(ledger, now))
     save(f"{OUT}/search.json", {"updatedAt": now, "teams": search})
+    save(f"{OUT}/notices.json", notices(ledger, days, now_dt))
     save(f"{OUT}/meta.json", {"updatedAt": now, "model": MODEL_VERSION, "season": SEASON,
                               "days": sorted(d for d in days if d >= (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")),
                               "competitions": {c: {"name": COMPS[c][0], "country": COMPS[c][1],
@@ -349,7 +352,8 @@ def run():
 
 def _slim(m):
     return {"id": m["id"], "kickoff": m["kickoff"], "home": m["home"], "away": m["away"],
-            "hg": m["hg"], "ag": m["ag"], "status": m["status"]}
+            "hg": m["hg"], "ag": m["ag"], "status": m["status"],
+            "homeCrest": m.get("homeCrest"), "awayCrest": m.get("awayCrest")}
 
 def settle(rec, m):
     if rec.get("result") or m["status"] != "finished" or m["hg"] is None:
@@ -394,6 +398,42 @@ def track_record(ledger, now):
 def _band(s, c):
     b = [r for r in s if r["pred"]["confidence"] == c]
     return {"sample": len(b), "hit": _rate(b)}
+
+def notices(ledger, days, now_dt):
+    """In-app notification inbox: announcements, daily predictions ready, and won/lost results."""
+    items = []
+    for a in load("announcements.json", []):            # you edit this file on GitHub to post news
+        if a.get("title"):
+            items.append({"id": "a-" + str(a.get("id", a["title"])), "t": a.get("date", now_dt.strftime("%Y-%m-%dT08:00:00Z")),
+                          "type": "news", "title": a["title"], "body": a.get("body", "")})
+    today = now_dt.strftime("%Y-%m-%d")
+    for day in sorted(days):
+        if day < today:
+            continue
+        preds = [m for m in days[day] if m.get("prediction")]
+        if not preds:
+            continue
+        top = max(preds, key=lambda m: max(m["prediction"]["prob"][k] for k in ("home", "draw", "away")))
+        pk = top["prediction"]["pick"]
+        name = top["home"] + " win" if pk == "home" else top["away"] + " win" if pk == "away" else "Draw"
+        items.append({"id": "p-" + day, "t": day + "T05:00:00Z", "type": "predictions",
+                      "title": f"{len(preds)} new predictions for {day}",
+                      "body": f"Strongest pick: {name} ({top['home']} v {top['away']}). Open VerdiGoal for the full analysis.",
+                      "matchId": top["id"], "kickoff": top["kickoff"]})
+        break                                            # only the next day with games
+    cutoff = (now_dt - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    done = sorted([r for r in ledger.values() if r.get("result") and r["kickoff"] >= cutoff and r["pred"]["confidence"] == "high"],
+                  key=lambda r: r["kickoff"], reverse=True)[:20]
+    for r in done:
+        ok = r["result"]["pickCorrect"]
+        pk = r["pred"]["pick"]
+        name = r["home"] + " win" if pk == "home" else r["away"] + " win" if pk == "away" else "Draw"
+        items.append({"id": "r-" + r["match"], "t": r["kickoff"], "type": "won" if ok else "lost",
+                      "title": f"{'🟢 Won' if ok else '🔴 Lost'}: {name}",
+                      "body": f"{r['home']} {r['result']['score']} {r['away']} · we gave it {round(r['pred']['prob'][pk] * 100)}%",
+                      "matchId": r["match"], "kickoff": r["kickoff"]})
+    items.sort(key=lambda x: x["t"], reverse=True)
+    return {"updatedAt": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "items": items[:40]}
 
 def history(ledger, now):
     s = sorted([r for r in ledger.values() if r.get("result")], key=lambda r: r["kickoff"], reverse=True)[:150]
