@@ -266,11 +266,30 @@ def team_stats(matches, R, now):
         t["pos"] = i + 1
     return table
 
-def head_to_head(home, away, pools):
+def positions_before(matches):
+    """League position of both teams just BEFORE each finished match (for head-to-head context)."""
+    fin = sorted([m for m in matches if m["status"] == "finished" and m["hg"] is not None], key=lambda m: m["kickoff"])
+    t, out = {}, {}
+    for m in fin:
+        for n in (m["home"], m["away"]):
+            t.setdefault(n, [0, 0, 0])                     # points, goal difference, goals for
+        if sum(1 for v in t.values()) >= 4 and any(v != [0, 0, 0] for v in t.values()):
+            order = sorted(t, key=lambda n: (-t[n][0], -t[n][1], -t[n][2], n))
+            out[m["id"]] = (order.index(m["home"]) + 1, order.index(m["away"]) + 1)
+        h, a = t[m["home"]], t[m["away"]]
+        h[0] += 3 if m["hg"] > m["ag"] else 1 if m["hg"] == m["ag"] else 0
+        a[0] += 3 if m["ag"] > m["hg"] else 1 if m["hg"] == m["ag"] else 0
+        h[1] += m["hg"] - m["ag"]; a[1] += m["ag"] - m["hg"]; h[2] += m["hg"]; a[2] += m["ag"]
+    return out
+
+def head_to_head(home, away, pools, pos=None):
     out = []
+    pos = pos or {}
     for m in pools:
         if m["status"] == "finished" and m["hg"] is not None and {m["home"], m["away"]} == {home, away}:
-            out.append({"date": m["kickoff"][:10], "home": m["home"], "away": m["away"], "score": f"{m['hg']}-{m['ag']}"})
+            p = pos.get(m["id"])
+            out.append({"date": m["kickoff"][:10], "home": m["home"], "away": m["away"], "score": f"{m['hg']}-{m['ag']}",
+                        "homePos": p[0] if p else None, "awayPos": p[1] if p else None})
     out.sort(key=lambda x: x["date"], reverse=True)
     return out[:6]
 
@@ -298,6 +317,7 @@ def run():
         table = team_stats(matches, R, now)
         byname = {t["name"]: t for t in table}
         pools = matches + prevdata.get(code, [])
+        pos = {**positions_before(prevdata.get(code, [])), **positions_before(matches)}
         for m in matches:
             ko = parse(m["kickoff"])
             if not (now_dt - timedelta(days=1) <= ko <= now_dt + timedelta(days=DAYS_AHEAD)):
@@ -325,7 +345,7 @@ def run():
             days.setdefault(day, []).append({
                 **m, "competition": name, "country": country, "source": sources.get(code),
                 "homeSlug": slug(m["home"]), "awaySlug": slug(m["away"]),
-                "dataStale": stale, "h2h": head_to_head(m["home"], m["away"], pools),
+                "dataStale": stale, "h2h": head_to_head(m["home"], m["away"], pools, pos),
                 "prediction": pred, "result": rec.get("result") if rec else None,
             })
         recent = sorted([m for m in matches if m["status"] == "finished"], key=lambda m: m["kickoff"], reverse=True)[:30]
@@ -355,7 +375,37 @@ def _slim(m):
             "hg": m["hg"], "ag": m["ag"], "status": m["status"],
             "homeCrest": m.get("homeCrest"), "awayCrest": m.get("awayCrest")}
 
+def review(rec):
+    """Short plain-language post-match explanation, built only from the pre-match numbers and the final score."""
+    p, r = rec["pred"], rec["result"]
+    home, away = rec["home"], rec["away"]
+    hg, ag = (int(x) for x in r["score"].split("-"))
+    xh, xa = p["xg"]
+    pick, actual = p["pick"], r["outcome"]
+    happened = {"home": f"{home} won", "away": f"{away} won", "draw": "It ended in a draw"}
+    a_pick = {"home": f"a {home} win", "away": f"an {away} win" if away[:1].lower() in "aeiou" else f"a {away} win", "draw": "a draw"}
+    out = []
+    if r["pickCorrect"]:
+        out.append(f"Called it: {happened[actual][0].upper() + happened[actual][1:]}, as VerdiGoal predicted ({round(p['prob'][pick] * 100)}%).")
+    else:
+        chance = round(p["prob"][actual] * 100)
+        kind = "an upset" if chance < 30 else "a surprise"
+        out.append(f"{happened[actual]}, {kind}: VerdiGoal gave that result {chance}% and favoured {a_pick[pick]} ({round(p['prob'][pick] * 100)}%).")
+    for team, g, x in ((home, hg, xh), (away, ag, xa)):
+        if g - x >= 1.2:
+            out.append(f"{team} scored {g}, well above the {x:.1f} goals expected before kickoff: clinical finishing on the day.")
+        elif x - g >= 1.2:
+            out.append(f"{team} scored only {g} against the {x:.1f} goals expected before kickoff: their attack misfired.")
+    if not r["pickCorrect"] and pick != "draw" and actual == "draw":
+        out.append("The favourite could not turn its edge into a winner, and the match ended level.")
+    tot, xt = hg + ag, xh + xa
+    if abs(tot - xt) >= 1.5:
+        out.append(f"{tot} goal{'' if tot == 1 else 's'} in total against {xt:.1f} expected: a much {'more open' if tot > xt else 'tighter'} game than the numbers suggested.")
+    return out[:4]
+
 def settle(rec, m):
+    if rec.get("result") and "review" not in rec["result"]:
+        rec["result"]["review"] = review(rec)
     if rec.get("result") or m["status"] != "finished" or m["hg"] is None:
         return
     actual = "home" if m["hg"] > m["ag"] else "draw" if m["hg"] == m["ag"] else "away"
@@ -365,6 +415,7 @@ def settle(rec, m):
                      "over25Correct": (p["over25"] >= 0.5) == (m["hg"] + m["ag"] > 2),
                      "bttsCorrect": (p["btts"] >= 0.5) == (m["hg"] > 0 and m["ag"] > 0),
                      "brier": round(sum((p[k] - (k == actual)) ** 2 for k in ("home", "draw", "away")), 4)}
+    rec["result"]["review"] = review(rec)
 
 def _rate(s, key="pickCorrect"):
     return round(sum(r["result"][key] for r in s) / len(s), 4) if s else None
