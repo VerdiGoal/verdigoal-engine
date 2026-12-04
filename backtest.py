@@ -3,7 +3,21 @@ import json, sys, glob, os
 sys.path.insert(0, os.path.dirname(__file__))
 import verdigoal_engine as E
 
-files = sys.argv[1:] or glob.glob("data/*.json")
+files = [a for a in sys.argv[1:] if a.endswith(".json")] or glob.glob("data/*.json")
+P = dict(E.PARAMS)
+for a in sys.argv[1:]:
+    if "=" in a:
+        k, v = a.split("="); P[k] = float(v)
+def load_prev(f):
+    p = os.path.join("data24", os.path.basename(f))
+    if not os.path.exists(p): return []
+    out = []
+    for m in json.load(open(p))["matches"]:
+        s = m.get("score"); s = s.get("ft") if isinstance(s, dict) else s
+        if isinstance(s, list) and len(s) == 2:
+            out.append({"id": "p", "kickoff": f"{m['date']}T{(m.get('time') or '15:00')[:5]}:00Z", "home": m["team1"],
+                        "away": m["team2"], "status": "finished", "hg": s[0], "ag": s[1]})
+    return out
 tot = {"n": 0, "hit": 0, "brier": 0, "o25": 0, "btts": 0, "bands": {}}
 for f in files:
     d = json.load(open(f))
@@ -14,10 +28,10 @@ for f in files:
         ms.append({"id": i, "kickoff": f"{m['date']}T{(m.get('time') or '15:00')[:5]}:00Z", "home": m["team1"],
                    "away": m["team2"], "status": "finished", "hg": s[0], "ag": s[1]})
     ms.sort(key=lambda m: m["kickoff"])
-    n0 = tot["n"]; cache = {}
+    n0 = tot["n"]; cache = {}; prev = load_prev(f)
     for m in ms:
         day = m["kickoff"][:10]
-        if day not in cache: cache = {day: E.team_ratings(ms, day + "T00:00:00Z")}
+        if day not in cache: cache = {day: E.team_ratings(ms, day + "T00:00:00Z", prev, P)}
         R = cache[day]
         if not R: continue
         p = E.predict(R, m["home"], m["away"])
