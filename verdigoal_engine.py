@@ -12,7 +12,7 @@ What it does each run:
 Run:  python verdigoal_engine.py
 Key:  set environment variable FOOTBALL_DATA_KEY (kept secret in GitHub Secrets).
 """
-import json, math, os, time, urllib.request
+import json, math, os, time, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 
 OUT = os.environ.get("VG_OUT", "docs")          # folder GitHub Pages serves
@@ -39,8 +39,12 @@ COMPS = {
 # ---------------------------------------------------------------- download
 def get_json(url, headers=None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "VerdiGoal"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:200]
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from None
 
 STATUS_MAP = {"SCHEDULED": "scheduled", "TIMED": "scheduled", "IN_PLAY": "live",
               "PAUSED": "halftime", "FINISHED": "finished", "POSTPONED": "postponed",
@@ -105,6 +109,12 @@ def load_all():
                     sources.setdefault(code, "openfootball")
             except Exception as e:
                 print(f"[warn] {code} {season}: {e}")
+                if KEY and code not in store:              # backup source so the app still gets fixtures
+                    try:
+                        store[code] = from_openfootball(code, label(season))
+                        sources[code] = "openfootball (backup)"
+                    except Exception as e2:
+                        print(f"[warn] {code} {season} backup: {e2}")
     return data, prevdata, sources
 
 # ---------------------------------------------------------------- model
