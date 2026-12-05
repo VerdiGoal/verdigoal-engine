@@ -17,10 +17,14 @@ from datetime import datetime, timedelta, timezone
 
 OUT = os.environ.get("VG_OUT", "docs")          # folder GitHub Pages serves
 KEY = os.environ.get("FOOTBALL_DATA_KEY", "").strip()
+ODDS_KEY = os.environ.get("ODDS_API_KEY", "").strip()   # the-odds-api.com free key (500 credits/month)
+STATE = os.environ.get("VG_STATE", "state")      # PRIVATE folder (kept in the Actions cache, never published)
+MARKET_WEIGHT = 0.0    # 0 = VerdiGoal percentages stay 100% our own stats; the market is only an alarm + Value Picks
+VALUE_EDGE = 0.07      # our chance must beat the bookies' (margin-free) chance by 7+ points to be a Value Pick
 _n = datetime.now(timezone.utc)
 SEASON = os.environ.get("VG_SEASON") or str(_n.year if _n.month >= 7 else _n.year - 1)  # season start year
 DAYS_AHEAD = 7
-MODEL_VERSION = "verdigoal-2.0"
+MODEL_VERSION = "verdigoal-2.1"
 
 # football-data.org free competitions -> (name, country, openfootball file)
 COMPS = {
@@ -64,6 +68,7 @@ def from_football_data(code, season):
             "home": m["homeTeam"].get("shortName") or m["homeTeam"]["name"],
             "away": m["awayTeam"].get("shortName") or m["awayTeam"]["name"],
             "homeCrest": m["homeTeam"].get("crest"), "awayCrest": m["awayTeam"].get("crest"),
+            "homeName": m["homeTeam"].get("name"), "awayName": m["awayTeam"].get("name"),
             "status": STATUS_MAP.get(m["status"], "scheduled"),
             "hg": ft.get("home"), "ag": ft.get("away"),
             "round": m.get("matchday"),
@@ -119,6 +124,139 @@ def load_all():
                     except Exception as e2:
                         print(f"[warn] {code} {season} backup: {e2}")
     return data, prevdata, sources
+
+# ---------------------------------------------------------------- market (team news)
+# Bookmaker prices react within minutes to injuries, suspensions, rotation, line-ups and
+# dressing-room news - things a results-only model cannot see. We read them privately,
+# remove the bookmaker margin, and blend them into VerdiGoal's own numbers.
+# Raw prices are NEVER published (licence + Play Store): only VerdiGoal's final percentages are.
+ODDS_SPORTS = {"PL": "soccer_epl", "ELC": "soccer_efl_champ", "PD": "soccer_spain_la_liga",
+               "BL1": "soccer_germany_bundesliga", "SA": "soccer_italy_serie_a", "FL1": "soccer_france_ligue_one",
+               "DED": "soccer_netherlands_eredivisie", "PPL": "soccer_portugal_primeira_liga",
+               "CL": "soccer_uefa_champs_league", "BSA": "soccer_brazil_campeonato",
+               "WC": "soccer_fifa_world_cup", "EC": "soccer_uefa_european_championship"}
+_STOP = {"fc", "cf", "afc", "sc", "ac", "ssc", "cd", "ud", "rc", "rcd", "sv", "vfb", "vfl", "tsg", "fk", "sl",
+         "de", "the", "and", "club", "calcio", "1", "04", "05", "1899", "1907", "1909", "1846", "1913"}
+_ALIAS = {"man": "manchester", "utd": "united", "wolves": "wolverhampton", "spurs": "tottenham",
+          "inter": "internazionale", "psg": "paris", "nott'm": "nottingham", "forest": "nottingham",
+          "m'gladbach": "monchengladbach", "gladbach": "monchengladbach", "hsv": "hamburger",
+          "leverkusen": "leverkusen", "bayer": "leverkusen", "atletico": "atletico", "atlético": "atletico"}
+
+def _norm(name):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    s = s.replace("&", " ").replace("-", " ").replace(".", " ")
+    toks = [_ALIAS.get(t, t) for t in s.split()]
+    return {t for t in toks if t not in _STOP and len(t) > 1}
+
+def _sim(a_names, b):
+    import difflib
+    tb = _norm(b); best = 0.0
+    for a in a_names:
+        ta = _norm(a)
+        if not ta or not tb: continue
+        jac = len(ta & tb) / len(ta | tb)
+        part = 1.0 if (ta <= tb or tb <= ta) else 0.0
+        seq = difflib.SequenceMatcher(None, " ".join(sorted(ta)), " ".join(sorted(tb))).ratio()
+        best = max(best, 0.45 * jac + 0.25 * part + 0.30 * seq)
+    return best
+
+def _state():
+    return load(f"{STATE}/market.json", {"pulled": {}, "credits": None, "probs": {}, "model": {}, "sports": None})
+
+def _odds_call(path):
+    url = f"https://api.the-odds-api.com/v4/{path}{'&' if '?' in path else '?'}apiKey={ODDS_KEY}"
+    req = urllib.request.Request(url, headers={"User-Agent": "VerdiGoal"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        left = r.headers.get("x-requests-remaining")
+        return json.loads(r.read().decode("utf-8")), (float(left) if left not in (None, "") else None)
+
+def consensus(event):
+    """Average margin-free 1X2 probabilities across bookmakers."""
+    hs, ds, as_ = [], [], []
+    for bk in event.get("bookmakers", []):
+        for mk in bk.get("markets", []):
+            if mk.get("key") != "h2h": continue
+            pr = {o["name"]: o["price"] for o in mk.get("outcomes", []) if o.get("price", 0) > 1}
+            h, a, d = pr.get(event["home_team"]), pr.get(event["away_team"]), pr.get("Draw")
+            if not (h and a and d): continue
+            s = 1 / h + 1 / d + 1 / a
+            hs.append(1 / h / s); ds.append(1 / d / s); as_.append(1 / a / s)
+    if len(hs) < 2: return None
+    n = len(hs)
+    return {"home": sum(hs) / n, "draw": sum(ds) / n, "away": sum(as_) / n, "books": n}
+
+def update_market(data, now_dt):
+    """Pull prices on a strict budget. Returns {match_id: {home, draw, away, books, t}}."""
+    st = _state()
+    if not ODDS_KEY:
+        return st.get("probs", {}), st
+    month_end = (now_dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+    days_left = max((month_end - now_dt).days, 1)
+    try:
+        if not st.get("sports") or st.get("sportsAt", "")[:10] != now_dt.strftime("%Y-%m-%d"):
+            sp, _ = _odds_call("sports?all=false")              # free call: which leagues are in season
+            st["sports"] = [s["key"] for s in sp]; st["sportsAt"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception as e:
+        print(f"[warn] odds sports list: {e}")
+    active = set(st.get("sports") or [])
+    for code, matches in data.items():
+        key = ODDS_SPORTS.get(code)
+        if not key or key not in active: continue
+        soon = [m for m in matches if m["status"] == "scheduled"
+                and now_dt <= parse(m["kickoff"]) <= now_dt + timedelta(hours=48)]
+        if not soon: continue
+        last = st["pulled"].get(code)
+        hrs = (now_dt - parse(last)).total_seconds() / 3600 if last else 999
+        kick_soon = any(parse(m["kickoff"]) <= now_dt + timedelta(hours=5) for m in soon)
+        credits = st.get("credits")
+        daily = hrs >= 20                                          # one main pull a day per league
+        late = kick_soon and hrs >= 3 and (credits is None or credits > days_left * 12)   # near-kickoff team news
+        if not (daily or late): continue
+        if credits is not None and credits < 3: break
+        try:
+            evs, left = _odds_call(f"sports/{key}/odds?regions=eu&markets=h2h&oddsFormat=decimal")
+        except Exception as e:
+            print(f"[warn] odds {code}: {e}"); continue
+        st["pulled"][code] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if left is not None: st["credits"] = left
+        for m in soon:
+            ko = parse(m["kickoff"]); best, bs = None, 0
+            for ev in evs:
+                if abs((parse(ev["commence_time"]) - ko).total_seconds()) > 3 * 3600: continue
+                s = _sim([m["home"], m.get("homeName") or ""], ev["home_team"]) + \
+                    _sim([m["away"], m.get("awayName") or ""], ev["away_team"])
+                if s > bs: best, bs = ev, s
+            if best and bs >= 0.9:
+                c = consensus(best)
+                if c:
+                    c["t"] = st["pulled"][code]
+                    st["probs"][m["id"]] = c
+        print(f"[odds] {code}: {len(evs)} events, credits left {st.get('credits')}")
+    cutoff = (now_dt - timedelta(days=3)).strftime("%Y-%m-%d")      # forget old prices
+    st["probs"] = {k: v for k, v in st["probs"].items() if v.get("t", "") >= cutoff}
+    return st["probs"], st
+
+def blend(pr, mk, rho, w=MARKET_WEIGHT):
+    """Mix the market into VerdiGoal's 1X2, then re-derive every goals market so they all agree."""
+    if not mk: return pr, None
+    model = {k: pr["prob"][k] for k in ("home", "draw", "away")}
+    target = {k: w * mk[k] + (1 - w) * model[k] for k in model}
+    total = pr["xg"][0] + pr["xg"][1]
+    want = target["home"] - target["away"]
+    lo, hi = 0.03, 0.97                                            # share of goals for the home side
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        q = from_lambdas(max(total * mid, 0.1), max(total * (1 - mid), 0.1), rho)["prob"]
+        if q["home"] - q["away"] < want: lo = mid
+        else: hi = mid
+    s = (lo + hi) / 2
+    out = from_lambdas(max(total * s, 0.1), max(total * (1 - s), 0.1), rho)
+    for k in target: out["prob"][k] = round(target[k], 4)
+    label(out)
+    for k in ("why", "form"):
+        if k in pr: out[k] = pr[k]
+    return out, model
 
 # ---------------------------------------------------------------- model
 # Tuned on 2025-26 and checked on 2024-25 (unseen): 51.5% 1X2, high-confidence 69%, Brier 0.590
@@ -190,7 +328,13 @@ def predict(R, home, away):
     lh = R["avg_h"] * att_h * def_a * (1 + P["form"] * (fh - fa))
     la = R["avg_a"] * att_a * def_h * (1 + P["form"] * (fa - fh))
     lh, la = max(lh, 0.15), max(la, 0.15)
-    rho = P["rho"]
+    pr = from_lambdas(lh, la, P["rho"])
+    pr["why"] = explain(th, ta, home, away, R, lh, la, pr["prob"], pr["pick"])
+    pr["form"] = {"home": "".join(f[1] for f in th["form"][-5:]), "away": "".join(f[1] for f in ta["form"][-5:])}
+    return pr
+
+def from_lambdas(lh, la, rho):
+    """Every market from two expected-goal numbers (Poisson + Dixon-Coles)."""
     def tau(i, j):                                     # Dixon-Coles low-score correction (more realistic draws)
         if i == 0 and j == 0: return 1 - lh * la * rho
         if i == 0 and j == 1: return 1 + lh * rho
@@ -233,17 +377,23 @@ def predict(R, home, away):
     for k in ht:
         p[k] = round(ht[k] / htot, 4)
     scores.sort(reverse=True)
+    out = {"xg": [round(lh, 2), round(la, 2)], "prob": p,
+           "scores": [{"s": f"{i}-{j}", "p": round(q / tot, 4)} for q, i, j in scores[:5]]}
+    label(out)
+    return out
+
+def label(pr):
+    """Pick, confidence, upset and draw-risk flags from the final probabilities."""
+    p = pr["prob"]
     pick = max(("home", "draw", "away"), key=lambda k: p[k])
     top = p[pick]
-    conf = "high" if top >= 0.60 else "medium" if top >= 0.45 else "low"
     fav, dog = ("home", "away") if p["home"] >= p["away"] else ("away", "home")
-    return {
-        "xg": [round(lh, 2), round(la, 2)], "prob": p, "pick": pick, "confidence": conf,
-        "scores": [{"s": f"{i}-{j}", "p": round(q / tot, 4)} for q, i, j in scores[:5]],
-        "upset": p[dog] >= 0.30 and p[fav] - p[dog] >= 0.15,
-        "why": explain(th, ta, home, away, R, lh, la, p, pick),
-        "form": {"home": "".join(f[1] for f in th["form"][-5:]), "away": "".join(f[1] for f in ta["form"][-5:])},
-    }
+    pr["pick"] = pick
+    pr["confidence"] = "high" if top >= 0.60 else "medium" if top >= 0.45 else "low"
+    pr["upset"] = p[dog] >= 0.30 and p[fav] - p[dog] >= 0.15
+    pr["drawRisk"] = abs(p["home"] - p["away"]) <= 0.10 and p["draw"] >= 0.26
+    pr["dc"] = {"1X": round(p["home"] + p["draw"], 4), "12": round(p["home"] + p["away"], 4),
+                "X2": round(p["draw"] + p["away"], 4)}
 
 def explain(th, ta, home, away, R, lh, la, p=None, pick=None):
     """Plain-language reasons built only from numbers the model actually used."""
@@ -453,6 +603,8 @@ def run():
         data = {c: [dict(m, status="scheduled", hg=None, ag=None) if m["kickoff"] > now else m for m in ms]
                 for c, ms in data.items()}
     ledger = load(f"{OUT}/ledger.json", {})          # frozen predictions, keyed by match id
+    market, mstate = ({}, _state()) if os.environ.get("VG_NOW") else update_market(data, now_dt)
+    rest = last_played(data)
     days, stale_flags, search = {}, {}, []
     for code, matches in data.items():
         R = team_ratings(matches, now, prevdata.get(code))
@@ -477,7 +629,19 @@ def run():
             if ko > now_dt and m["status"] == "scheduled" and R and not stale:
                 pr = predict(R, m["home"], m["away"])
                 if pr:
-                    pr["why"] = reasons(m, pr, R, byname, head_to_head(m["home"], m["away"], pools))                                   # update until kickoff; history keeps every change
+                    mk = market.get(m["id"])
+                    pr, model = blend(pr, mk, R["P"]["rho"]) if MARKET_WEIGHT else (pr, None)
+                    if mk:
+                        ours = model or {k: pr["prob"][k] for k in ("home", "draw", "away")}
+                        mstate.setdefault("model", {})[m["id"]] = ours          # private: stats-only view
+                        mstate.setdefault("mk", {})[m["id"]] = {k: mk[k] for k in ("home", "draw", "away")}
+                        edge = {k: ours[k] - mk[k] for k in ("home", "draw", "away")}
+                        best = max(edge, key=edge.get)
+                        pr["value"] = best if edge[best] >= VALUE_EDGE and ours[best] >= 0.30 else None
+                        model = ours
+                    pr["market"] = bool(mk)
+                    pr["why"] = news_reasons(m, pr, model, mk, rest, now_dt) + \
+                        reasons(m, pr, R, byname, head_to_head(m["home"], m["away"], pools))                                   # update until kickoff; history keeps every change
                     hist = (rec or {}).get("history", [])
                     snap = {"t": now, "h": pr["prob"]["home"], "d": pr["prob"]["draw"], "a": pr["prob"]["away"]}
                     if not hist or max(abs(hist[-1][k] - snap[k]) for k in "hda") >= 0.01:
@@ -510,7 +674,14 @@ def run():
         ms.sort(key=lambda x: (x["kickoff"], x["competition"]))
         save(f"{OUT}/fixtures/{day}.json", {"date": day, "updatedAt": now, "matches": ms})
     save(f"{OUT}/ledger.json", ledger)
-    save(f"{OUT}/track-record.json", track_record(ledger, now))
+    tr = track_record(ledger, now)
+    tr["marketCheck"] = market_check(ledger, mstate)
+    save(f"{OUT}/track-record.json", tr)
+    keep = {k for k in ledger}
+    mstate["model"] = {k: v for k, v in mstate.get("model", {}).items() if k in keep}
+    mstate["mk"] = {k: v for k, v in mstate.get("mk", {}).items() if k in keep}
+    if not os.environ.get("VG_NOW"):
+        save(f"{STATE}/market.json", mstate)
     save(f"{OUT}/history.json", history(ledger, now))
     save(f"{OUT}/search.json", {"updatedAt": now, "teams": search})
     save(f"{OUT}/notices.json", notices(ledger, days, now_dt))
@@ -520,6 +691,72 @@ def run():
                                                "source": sources.get(c), "stale": stale_flags.get(c, False)}
                                            for c in data}})
     print(f"Done: {sum(len(v) for v in days.values())} matches over {len(days)} days, ledger {len(ledger)}")
+
+def last_played(data):
+    """Every finished game per team across ALL our competitions (league + Champions League)."""
+    out = {}
+    for code, ms in data.items():
+        for m in ms:
+            if m["status"] == "finished":
+                for t in (m["home"], m["away"]):
+                    out.setdefault(t, []).append((m["kickoff"], code))
+    for t in out: out[t].sort()
+    return out
+
+def news_reasons(m, pr, model, mk, rest, now_dt):
+    """Team-news, rest and draw-risk notes. Shown first because they matter most on the day."""
+    lines = []
+    if model and mk:
+        down = [s for s in ("home", "away") if mk[s] - model[s] <= -0.10]
+        up = [s for s in ("home", "away") if mk[s] - model[s] >= 0.10]
+        if down:
+            s = down[0]; o = "away" if s == "home" else "home"
+            lines.append(f"⚠️ Team news alert: the betting market rates {m[s]} well below their stats"
+                         + (f" and has moved towards {m[o]}" if o in up else "")
+                         + " - often injuries, suspensions or rotation. Check team news before you bet.")
+        elif up:
+            s = up[0]
+            lines.append(f"📈 Team news alert: the betting market backs {m[s]} more than their stats - often key players returning or a weakened opponent. Check team news before you bet.")
+        else:
+            lines.append("✅ Team news checked: no warning signs - the betting market agrees with VerdiGoal.")
+    ko = parse(m["kickoff"])
+    gap = {}
+    for side in ("home", "away"):
+        prev = [g for g in rest.get(m[side], []) if parse(g[0]) < ko]
+        if prev: gap[side] = ((ko - parse(prev[-1][0])).total_seconds() / 86400, prev[-1][1])
+    if len(gap) == 2:
+        for side, other in (("home", "away"), ("away", "home")):
+            d, comp = gap[side]; od = gap[other][0]
+            if d <= 3.5 and od >= 5.5:
+                where = " in the Champions League" if comp == "CL" else ""
+                lines.append(f"🔋 {m[side]} played only {d:.0f} days ago{where}; {m[other]} have had {od:.0f} days' rest. Watch for tired legs or rotation.")
+    p = pr["prob"]
+    if pr.get("drawRisk"):
+        dc, side = ("1X", "home") if p["home"] >= p["away"] else ("X2", "away")
+        lines.append(f"⚖️ Draw risk HIGH: evenly matched. Safer cover: Double Chance {dc} ({round(pr['dc'][dc] * 100)}%).")
+    return lines[:3]
+
+def market_check(ledger, st):
+    """Private-data scoreboard, published as totals only: our stats vs bookies vs a 60/40 mix, and Value Picks."""
+    acc = {"stats": [0, 0.0], "market": [0, 0.0], "mix": [0, 0.0]}; n = 0; vn = vw = 0; vprofit = 0.0
+    for mid, rec in ledger.items():
+        r, mo, mk = rec.get("result"), st.get("model", {}).get(mid), st.get("mk", {}).get(mid)
+        if not r or not mo or not mk: continue
+        o = r["outcome"]; n += 1
+        mix = {k: 0.6 * mk[k] + 0.4 * mo[k] for k in mo}
+        for name, p in (("stats", mo), ("market", mk), ("mix", mix)):
+            acc[name][0] += max(p, key=p.get) == o
+            acc[name][1] += sum((p[k] - (k == o)) ** 2 for k in ("home", "draw", "away"))
+        v = rec["pred"].get("value")
+        if v:
+            vn += 1; vw += v == o
+            vprofit += (0.95 / mk[v] - 1) if v == o else -1      # 1 unit at a typical bookie price
+    if not n: return {"n": 0}
+    out = {"n": n}
+    for name, (h, b) in acc.items():
+        out[name] = {"hit": round(h / n, 3), "brier": round(b / n, 4)}
+    out["valuePicks"] = {"n": vn, "won": vw, "profitUnits": round(vprofit, 2)}
+    return out
 
 def _slim(m):
     return {"id": m["id"], "kickoff": m["kickoff"], "home": m["home"], "away": m["away"],

@@ -1,4 +1,14 @@
 [
-  {"id": "welcome", "date": "2026-12-04T09:00:00Z", "title": "Welcome to VerdiGoal ⚽",
-   "body": "Daily predictions for 10 top leagues, updated every 4 hours. Predict smarter, understand every match."}
+ {
+  "id": "teamnews-v21b",
+  "date": "2026-12-06T06:00:00Z",
+  "title": "New: Team news alerts 🩺",
+  "body": "VerdiGoal now checks the latest team news (injuries, suspensions, rotation) before every match. Look for ⚠️ alerts, 🔋 tired-legs and ⚖️ draw-risk notes in each match analysis."
+ },
+ {
+  "id": "welcome",
+  "date": "2026-12-04T09:00:00Z",
+  "title": "Welcome to VerdiGoal ⚽",
+  "body": "Daily predictions for 10 top leagues, updated every 4 hours. Predict smarter, understand every match."
+ }
 ]
