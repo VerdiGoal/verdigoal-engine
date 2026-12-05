@@ -668,7 +668,8 @@ def run():
                           key=lambda m: m["kickoff"])[:30]
         save(f"{OUT}/competitions/{code}.json", {"code": code, "name": name, "country": country, "updatedAt": now,
              "source": sources.get(code), "stale": stale, "table": table,
-             "results": [_slim(m) for m in recent], "fixtures": [_slim(m) for m in upcoming]})
+             "results": [_slim(m) for m in recent], "fixtures": [_slim(m) for m in upcoming],
+             "ratings": export_ratings(R)})
         search += [{"n": t["name"], "s": t["slug"], "c": code, "cn": name} for t in table]
     for day, ms in days.items():
         ms.sort(key=lambda x: (x["kickoff"], x["competition"]))
@@ -691,6 +692,15 @@ def run():
                                                "source": sources.get(c), "stale": stale_flags.get(c, False)}
                                            for c in data}})
     print(f"Done: {sum(len(v) for v in days.values())} matches over {len(days)} days, ledger {len(ledger)}")
+
+def export_ratings(R):
+    """Team strengths for the app's Match Analyst (any two teams, any market, computed on the phone)."""
+    if not R: return None
+    r4 = lambda x: round(x, 4)
+    return {"avgH": r4(R["avg_h"]), "avgA": r4(R["avg_a"]), "rho": R["P"]["rho"], "venue": R["P"]["venue"],
+            "teams": {n: {"att": r4(t["att"]), "def": r4(t["def"]), "hatt": r4(t["hatt"]), "hdef": r4(t["hdef"]),
+                          "aatt": r4(t["aatt"]), "adef": r4(t["adef"]), "g": len(t["res"])}
+                      for n, t in R["teams"].items()}}
 
 def last_played(data):
     """Every finished game per team across ALL our competitions (league + Champions League)."""
