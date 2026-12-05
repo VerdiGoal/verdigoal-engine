@@ -34,6 +34,8 @@ COMPS = {
     "PPL": ("Primeira Liga", "Portugal", "pt.1"),
     "CL":  ("Champions League", "Europe", None),
     "BSA": ("Brasileirão", "Brazil", None),
+    "WC":  ("FIFA World Cup", "World", None),
+    "EC":  ("European Championship", "Europe", None),
 }
 
 # ---------------------------------------------------------------- download
@@ -195,20 +197,41 @@ def predict(R, home, away):
         if i == 1 and j == 0: return 1 + la * rho
         if i == 1 and j == 1: return 1 - rho
         return 1.0
-    p = {"home": 0, "draw": 0, "away": 0, "over15": 0, "over25": 0, "over35": 0, "btts": 0}
+    p = {"home": 0, "draw": 0, "away": 0, "over05": 0, "over15": 0, "over25": 0, "over35": 0, "over45": 0, "btts": 0,
+         "odd": 0, "hOver05": 0, "hOver15": 0, "aOver05": 0, "aOver15": 0, "hCS": 0, "aCS": 0,
+         "goals01": 0, "goals23": 0, "goals4p": 0, "hWinNil": 0, "aWinNil": 0}
     scores, tot = [], 0
     for i in range(11):
         for j in range(11):
             q = pois(i, lh) * pois(j, la) * tau(i, j)
             tot += q
             scores.append((q, i, j))
+            t = i + j
             p["home" if i > j else "draw" if i == j else "away"] += q
-            if i + j > 1: p["over15"] += q
-            if i + j > 2: p["over25"] += q
-            if i + j > 3: p["over35"] += q
+            for line, key in ((0, "over05"), (1, "over15"), (2, "over25"), (3, "over35"), (4, "over45")):
+                if t > line: p[key] += q
             if i and j: p["btts"] += q
+            if t % 2: p["odd"] += q
+            if i > 0: p["hOver05"] += q
+            if i > 1: p["hOver15"] += q
+            if j > 0: p["aOver05"] += q
+            if j > 1: p["aOver15"] += q
+            if j == 0: p["hCS"] += q
+            if i == 0: p["aCS"] += q
+            if i > j and j == 0: p["hWinNil"] += q
+            if j > i and i == 0: p["aWinNil"] += q
+            p["goals01" if t <= 1 else "goals23" if t <= 3 else "goals4p"] += q
     for k in p:
         p[k] = round(p[k] / tot, 4)
+    # Half-time result: about 45% of goals come before the break
+    ht = {"htHome": 0, "htDraw": 0, "htAway": 0}
+    for i in range(8):
+        for j in range(8):
+            q = pois(i, lh * 0.45) * pois(j, la * 0.45)
+            ht["htHome" if i > j else "htDraw" if i == j else "htAway"] += q
+    htot = sum(ht.values())
+    for k in ht:
+        p[k] = round(ht[k] / htot, 4)
     scores.sort(reverse=True)
     pick = max(("home", "draw", "away"), key=lambda k: p[k])
     top = p[pick]

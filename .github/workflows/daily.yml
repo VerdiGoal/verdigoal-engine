@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "0 */4 * * *"     # every 4 hours (UTC)
   workflow_dispatch:          # lets you press "Run workflow" by hand
+  push:                       # runs straight away whenever the engine itself is updated
+    branches: [main]
+    paths: ["verdigoal_engine.py", "announcements.json", ".github/workflows/daily.yml"]
 
 permissions:
   contents: write
