@@ -2,7 +2,7 @@ name: VerdiGoal daily predictions
 
 on:
   schedule:
-    - cron: "0 */4 * * *"     # every 4 hours (UTC)
+    - cron: "23 */3 * * *"    # every 3 hours (UTC); Cloudflare also wakes it every 2 hours
   workflow_dispatch:          # lets you press "Run workflow" by hand
   push:                       # runs straight away whenever the engine itself is updated
     branches: [main]
