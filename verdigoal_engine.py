@@ -622,7 +622,7 @@ def run():
         byname = {t["name"]: t for t in table}
         for m in matches:
             ko = parse(m["kickoff"])
-            if not (now_dt - timedelta(days=1) <= ko <= now_dt + timedelta(days=DAYS_AHEAD)):
+            if not (now_dt - timedelta(days=7) <= ko <= now_dt + timedelta(days=DAYS_AHEAD)):
                 if m["id"] in ledger: settle(ledger[m["id"]], m)
                 continue
             rec = ledger.get(m["id"])
@@ -687,7 +687,7 @@ def run():
     save(f"{OUT}/search.json", {"updatedAt": now, "teams": search})
     save(f"{OUT}/notices.json", notices(ledger, days, now_dt))
     save(f"{OUT}/meta.json", {"updatedAt": now, "model": MODEL_VERSION, "season": SEASON,
-                              "days": sorted(d for d in days if d >= (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")),
+                              "days": sorted(d for d in days if d >= (now_dt - timedelta(days=7)).strftime("%Y-%m-%d")),
                               "competitions": {c: {"name": COMPS[c][0], "country": COMPS[c][1],
                                                "source": sources.get(c), "stale": stale_flags.get(c, False)}
                                            for c in data}})
