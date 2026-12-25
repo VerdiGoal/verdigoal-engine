@@ -6,7 +6,7 @@ on:
   workflow_dispatch:          # lets you press "Run workflow" by hand
   push:                       # runs straight away whenever the engine itself is updated
     branches: [main]
-    paths: ["verdigoal_engine.py", "announcements.json", ".github/workflows/daily.yml"]
+    paths: ["verdigoal_engine.py", "world.py", "announcements.json", ".github/workflows/daily.yml"]
 
 permissions:
   contents: write
@@ -34,6 +34,12 @@ jobs:
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
         run: python verdigoal_engine.py
+      - name: World leagues (API-Football add-on)
+        if: always()
+        continue-on-error: true
+        env:
+          APIFOOTBALL_KEY: ${{ secrets.APIFOOTBALL_KEY }}
+        run: python world.py
       - name: Keep private team-news memory
         if: always()
         uses: actions/cache/save@v4
