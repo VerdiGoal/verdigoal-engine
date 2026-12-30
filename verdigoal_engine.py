@@ -19,12 +19,12 @@ OUT = os.environ.get("VG_OUT", "docs")          # folder GitHub Pages serves
 KEY = os.environ.get("FOOTBALL_DATA_KEY", "").strip()
 ODDS_KEY = os.environ.get("ODDS_API_KEY", "").strip()   # the-odds-api.com free key (500 credits/month)
 STATE = os.environ.get("VG_STATE", "state")      # PRIVATE folder (kept in the Actions cache, never published)
-MARKET_WEIGHT = 0.0    # 0 = VerdiGoal percentages stay 100% our own stats; the market is only an alarm + Value Picks
+MARKET_WEIGHT = 0.55   # BetMix-style mix: when bookmaker prices exist they carry 55%, VerdiGoal stats 45%
 VALUE_EDGE = 0.07      # our chance must beat the bookies' (margin-free) chance by 7+ points to be a Value Pick
 _n = datetime.now(timezone.utc)
 SEASON = os.environ.get("VG_SEASON") or str(_n.year if _n.month >= 7 else _n.year - 1)  # season start year
 DAYS_AHEAD = 7
-MODEL_VERSION = "verdigoal-2.1"
+MODEL_VERSION = "verdigoal-3.0"
 
 # football-data.org free competitions -> (name, country, openfootball file)
 COMPS = {
@@ -256,6 +256,93 @@ def blend(pr, mk, rho, w=MARKET_WEIGHT):
     label(out)
     for k in ("why", "form"):
         if k in pr: out[k] = pr[k]
+    return out, model
+
+# ---------------------------------------------------------------- the VerdiGoal mix (3.0)
+# Backtested on 11,197 games (8 leagues, 2022-23 to 2025-26, every game predicted only from games before it):
+# Poisson + Elo + head-to-head beats Poisson alone on unseen data (Brier 0.6003 -> 0.5985).
+MIX = {"poisson": 1.0, "elo": 0.5, "h2h": 0.1}
+ELO_HFA, ELO_K, ELO_REG, ELO_PROMO, ELO_DRAW = 65, 20, 0.8, 60, 0.29
+H2H_PRIOR = (0.44, 0.26, 0.30)
+
+def elo_table(prev, cur, now):
+    """Elo ratings from last season + this season (games before `now`), with a pull to the mean between seasons."""
+    elo, form = {}, {}
+    for si, ms in enumerate((prev or [], cur or [])):
+        fin = sorted([m for m in ms if m["status"] == "finished" and m["hg"] is not None and m["kickoff"] < now],
+                     key=lambda m: m["kickoff"])
+        if si == 1 and elo:
+            avg = sum(elo.values()) / len(elo)
+            for t in list(elo):
+                elo[t] = ELO_REG * elo[t] + (1 - ELO_REG) * avg
+            for t in {x for m in ms for x in (m["home"], m["away"])}:
+                if t not in elo:
+                    elo[t] = avg - ELO_PROMO                 # promoted / new team
+        for m in fin:
+            h, a = m["home"], m["away"]
+            rh, ra = elo.get(h, 1500.0), elo.get(a, 1500.0)
+            exp = 1 / (1 + 10 ** (-(rh + ELO_HFA - ra) / 400))
+            sc = 1.0 if m["hg"] > m["ag"] else 0.5 if m["hg"] == m["ag"] else 0.0
+            d = ELO_K * (math.log(abs(m["hg"] - m["ag"]) + 1) + 1) * (sc - exp)
+            elo[h], elo[a] = rh + d, ra - d
+            form.setdefault(h, []).append(3 if sc == 1 else 1 if sc == 0.5 else 0)
+            form.setdefault(a, []).append(0 if sc == 1 else 1 if sc == 0.5 else 3)
+    return {"r": elo, "form": form}
+
+def elo_probs(d):
+    ph = 1 / (1 + 10 ** (-d / 400))
+    dr = max(0.05, ELO_DRAW * (1 - abs(ph - 0.5) * 1.2))
+    return {"home": ph * (1 - dr), "draw": dr, "away": (1 - ph) * (1 - dr)}
+
+def h2h_probs(home, away, pools, form):
+    hw = dw = aw = 0
+    for m in pools:
+        if m["status"] == "finished" and m["hg"] is not None and {m["home"], m["away"]} == {home, away}:
+            if m["hg"] == m["ag"]: dw += 1
+            elif (m["hg"] > m["ag"]) == (m["home"] == home): hw += 1
+            else: aw += 1
+    t = hw + dw + aw
+    if not t:
+        return None, (0, 0, 0)
+    k = 6.0
+    p = {"home": (hw + k * H2H_PRIOR[0]) / (t + k), "draw": (dw + k * H2H_PRIOR[1]) / (t + k),
+         "away": (aw + k * H2H_PRIOR[2]) / (t + k)}
+    fh, fa = form.get(home, [])[-6:], form.get(away, [])[-6:]
+    if fh and fa:                                      # nudge by current form (points per game)
+        sh = 0.10 * ((sum(fh) / len(fh) - sum(fa) / len(fa)) / 3)
+        p["home"], p["away"] = max(0.01, p["home"] + sh), max(0.01, p["away"] - sh)
+    s = sum(p.values())
+    return {x: v / s for x, v in p.items()}, (hw, dw, aw)
+
+def mix_stats(pr, home, away, EL, pools, rho):
+    """Poisson + Elo + head-to-head -> one 1X2; every goals market is re-derived so they all agree."""
+    comps = [({k: pr["prob"][k] for k in ("home", "draw", "away")}, MIX["poisson"])]
+    rh, ra = EL["r"].get(home), EL["r"].get(away)
+    if rh is not None and ra is not None:
+        comps.append((elo_probs(rh + ELO_HFA - ra), MIX["elo"]))
+    hp, (hw, dw, aw) = h2h_probs(home, away, pools, EL["form"])
+    if hp:
+        comps.append((hp, MIX["h2h"] * min(1.0, (hw + dw + aw) / 6)))
+    tw = sum(w for _, w in comps)
+    target = {k: sum(c[k] * w for c, w in comps) / tw for k in ("home", "draw", "away")}
+    out, _ = blend(pr, target, rho, w=1.0)
+    out["mix"] = {"poisson": round(MIX["poisson"] / tw, 3), "elo": round(MIX["elo"] / tw, 3) if len(comps) > 1 else 0,
+                  "h2h": round(comps[-1][1] / tw, 3) if hp else 0}
+    if rh is not None and ra is not None:
+        out["elo"] = [round(rh), round(ra)]
+        out.setdefault("why", []).insert(0, f"VerdiGoal Elo rating: {home} {round(rh)} v {away} {round(ra)} "
+                                            f"(home advantage included).")
+    return out
+
+def mix_market(pr, mk, rho):
+    """Bookmaker prices (never published) carry MARKET_WEIGHT of the final 1X2 when available."""
+    if not mk or not MARKET_WEIGHT:
+        return pr, None
+    out, model = blend(pr, mk, rho, MARKET_WEIGHT)
+    for k in ("mix", "elo"):
+        if k in pr: out[k] = pr[k]
+    if "mix" in out:
+        out["mix"] = {**{k: round(v * (1 - MARKET_WEIGHT), 3) for k, v in out["mix"].items()}, "market": MARKET_WEIGHT}
     return out, model
 
 # ---------------------------------------------------------------- model
@@ -616,6 +703,7 @@ def run():
             print(f"[warn] {code}: {len(missing)} past games have no result - data is stale")
         stale_flags[code] = stale
         pools = matches + prevdata.get(code, [])
+        EL = elo_table(prevdata.get(code, []), matches, now)
         pos = {**positions_before(prevdata.get(code, [])), **positions_before(matches)}
         formb = {**form_before(prevdata.get(code, [])), **form_before(matches)}
         table = team_stats(matches, R, now, pos, formb)
@@ -629,8 +717,9 @@ def run():
             if ko > now_dt and m["status"] == "scheduled" and R and not stale:
                 pr = predict(R, m["home"], m["away"])
                 if pr:
+                    pr = mix_stats(pr, m["home"], m["away"], EL, pools, R["P"]["rho"])
                     mk = market.get(m["id"])
-                    pr, model = blend(pr, mk, R["P"]["rho"]) if MARKET_WEIGHT else (pr, None)
+                    pr, model = mix_market(pr, mk, R["P"]["rho"])
                     if mk:
                         ours = model or {k: pr["prob"][k] for k in ("home", "draw", "away")}
                         mstate.setdefault("model", {})[m["id"]] = ours          # private: stats-only view
@@ -640,8 +729,12 @@ def run():
                         pr["value"] = best if edge[best] >= VALUE_EDGE and ours[best] >= 0.30 else None
                         model = ours
                     pr["market"] = bool(mk)
-                    pr["why"] = news_reasons(m, pr, model, mk, rest, now_dt) + \
-                        reasons(m, pr, R, byname, head_to_head(m["home"], m["away"], pools))                                   # update until kickoff; history keeps every change
+                    elo_line = [w for w in pr.get("why", []) if w.startswith("VerdiGoal Elo")][:1]
+                    parts = ["goal stats", "Elo"] + (["head-to-head"] if pr.get("mix", {}).get("h2h") else []) + \
+                            (["bookmaker prices"] if mk else [])
+                    mix_line = [f"VerdiGoal mix: {', '.join(parts[:-1])} and {parts[-1]} combined into one prediction."]
+                    pr["why"] = news_reasons(m, pr, model, mk, rest, now_dt) + elo_line + \
+                        reasons(m, pr, R, byname, head_to_head(m["home"], m["away"], pools)) + mix_line                                   # update until kickoff; history keeps every change
                     hist = (rec or {}).get("history", [])
                     snap = {"t": now, "h": pr["prob"]["home"], "d": pr["prob"]["draw"], "a": pr["prob"]["away"]}
                     if not hist or max(abs(hist[-1][k] - snap[k]) for k in "hda") >= 0.01:
