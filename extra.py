@@ -8,7 +8,7 @@ Poland, Romania, Argentina, Mexico, USA, Japan, China, Ireland...) it:
   2. rates every team with VerdiGoal's OWN model (the same Poisson model as the main leagues),
   3. predicts the upcoming fixtures listed in fixtures.csv / new_league_fixtures.csv,
   4. settles finished matches (WON / LOST) from the results files.
-Bookmaker odds in those files are NOT used or published: VerdiGoal percentages stay its own.
+Bookmaker odds in those files are used privately (55% of the 1X2 mix, like BetMix) and are NEVER published.
 Source of truth: docs/extra/<date>.json. Each run re-adds those matches to the public day files.
 If anything fails, it stops quietly: the main leagues are never touched.
 """
@@ -38,6 +38,10 @@ DIVS = {
 NEW = {"Argentina": "ARG", "Austria": "AUT", "China": "CHN", "Denmark": "DNK", "Finland": "FIN",
        "Ireland": "IRL", "Japan": "JPN", "Mexico": "MEX", "Norway": "NOR", "Poland": "POL",
        "Romania": "ROU", "Russia": "RUS", "Sweden": "SWE", "Switzerland": "SWZ", "USA": "USA"}
+
+
+SEARCH = []                                               # extra teams for the app's search
+MK = {}                                                   # private market prices by match id (never saved)
 
 
 def log(*a):
@@ -127,6 +131,19 @@ def results_new(code, now_dt):
     return cur, prev
 
 
+def market_from(r):
+    """Fair 1X2 from the average (or Bet365) prices in a fixtures row. Kept private."""
+    for h, d, a in (("AvgH", "AvgD", "AvgA"), ("B365H", "B365D", "B365A"), ("MaxH", "MaxD", "MaxA")):
+        try:
+            oh, od, oa = float(r[h]), float(r[d]), float(r[a])
+            if min(oh, od, oa) > 1:
+                inv = (1 / oh, 1 / od, 1 / oa); s = sum(inv)
+                return {"home": inv[0] / s, "draw": inv[1] / s, "away": inv[2] / s}
+        except Exception:
+            continue
+    return None
+
+
 def shell(key, ko, home, away, league, country):
     return {"id": mid(key, ko, home, away), "comp": f"X{key}", "kickoff": ko, "home": home, "away": away,
             "homeName": home, "awayName": away, "homeCrest": None, "awayCrest": None,
@@ -142,13 +159,25 @@ def predict_league(fixtures, cur, prev, now_dt, store):
     R = E.team_ratings(cur, now, prev)
     if not R:
         return 0
+    EL = E.elo_table(prev, cur, now)
     pools = cur + prev
     pos = {**E.positions_before(prev), **E.positions_before(cur)}
     formb = {**E.form_before(prev), **E.form_before(cur)}
     try:
-        byname = {t["name"]: t for t in E.team_stats(cur, R, now, pos, formb)}
+        table = E.team_stats(cur + fixtures, R, now, pos, formb)
     except Exception:
-        byname = {}
+        table = []
+    byname = {t["name"]: t for t in table}
+    if fixtures and table:                                # team pages in the app read this file
+        f0 = fixtures[0]
+        recent = sorted(cur, key=lambda m: m["kickoff"], reverse=True)[:30]
+        upcoming = sorted(fixtures, key=lambda m: m["kickoff"])[:30]
+        E.save(f"{OUT}/competitions/{f0['comp']}.json", {
+            "code": f0["comp"], "name": f0["competition"], "country": f0["country"], "updatedAt": now,
+            "source": "Football-Data.co.uk", "stale": False, "table": table,
+            "results": [E._slim(m) for m in recent], "fixtures": [E._slim(m) for m in upcoming],
+            "ratings": E.export_ratings(R)})
+        SEARCH.extend({"n": t["name"], "s": t["slug"], "c": f0["comp"], "cn": f0["competition"]} for t in table)
     made = 0
     for m in fixtures:
         day = m["kickoff"][:10]
@@ -158,16 +187,24 @@ def predict_league(fixtures, cur, prev, now_dt, store):
         pr = E.predict(R, m["home"], m["away"])
         if not pr:
             continue
+        pr = E.mix_stats(pr, m["home"], m["away"], EL, pools, R["P"]["rho"])
+        mk = MK.get(m["id"])
+        pr, _ = E.mix_market(pr, mk, R["P"]["rho"])
+        pr["market"] = bool(mk)
         h2h = E.head_to_head(m["home"], m["away"], pools, pos, formb)
+        elo_line = [w for w in pr.get("why", []) if w.startswith("VerdiGoal Elo")][:1]
         try:
-            pr["why"] = E.reasons(m, pr, R, byname, h2h)
+            base = E.reasons(m, pr, R, byname, h2h)
         except Exception:
-            pass
+            base = []
+        parts = ["goal stats", "Elo"] + (["head-to-head"] if pr.get("mix", {}).get("h2h") else []) + \
+                (["bookmaker prices"] if mk else [])
+        pr["why"] = elo_line + base + [f"VerdiGoal mix: {', '.join(parts[:-1])} and {parts[-1]} combined into one prediction."]
         for side in ("home", "away"):
             t = byname.get(m[side])
             if t and "strengthRank" in t:
                 pr[side + "Rank"] = t["strengthRank"]
-        pr.update(market=False, moves=[], generatedAt=now, model=E.MODEL_VERSION + "-extra")
+        pr.update(moves=[], generatedAt=now, model=E.MODEL_VERSION + "-extra")
         dfile["matches"].append(dict(m, prediction=pr, h2h=h2h))
         made += 1
     return made
@@ -242,7 +279,9 @@ def run():
             if not ko or not (soon < E.parse(ko) <= horizon):
                 continue
             lg, ct = DIVS[div]
-            todo.setdefault(div, ("main", lg, ct, []))[3].append(shell(div, ko, r["HomeTeam"], r["AwayTeam"], lg, ct))
+            sh = shell(div, ko, r["HomeTeam"], r["AwayTeam"], lg, ct)
+            MK[sh["id"]] = market_from(r)
+            todo.setdefault(div, ("main", lg, ct, []))[3].append(sh)
         for r in fetch_csv("new_league_fixtures.csv"):
             code = NEW.get(r.get("Country"))
             if not code:
@@ -251,7 +290,9 @@ def run():
             if not ko or not (soon < E.parse(ko) <= horizon):
                 continue
             lg, ct = r.get("League") or "League", r["Country"]
-            todo.setdefault(code, ("new", lg, ct, []))[3].append(shell(code, ko, r["Home"], r["Away"], lg, ct))
+            sh = shell(code, ko, r["Home"], r["Away"], lg, ct)
+            MK[sh["id"]] = market_from(r)
+            todo.setdefault(code, ("new", lg, ct, []))[3].append(sh)
         # leagues that still have matches waiting for a result
         pending = {}
         for dfile in store.values():
@@ -279,6 +320,12 @@ def run():
         log("stopped early:", repr(e))
     finally:
         merge_into_day_files(now_dt)
+        if SEARCH:
+            idx = E.load(f"{OUT}/search.json", None)
+            if idx is not None:
+                have = {(t.get("s"), t.get("c")) for t in idx.get("teams", [])}
+                idx["teams"] = idx.get("teams", []) + [t for t in SEARCH if (t["s"], t["c"]) not in have]
+                E.save(f"{OUT}/search.json", idx)
 
 
 if __name__ == "__main__":
